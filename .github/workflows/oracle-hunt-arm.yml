@@ -49,7 +49,7 @@ jobs:
           cache-dependency-path: "requirements-hunter.txt"
 
       - name: Install OCI SDK
-        run: pip install --no-cache-dir -r requirements-hunter.txt
+        run: pip install -r requirements-hunter.txt
 
       - name: Attempt Oracle Always Free ARM64 provisioning
         id: hunt
