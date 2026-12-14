@@ -2,10 +2,9 @@ name: Oracle Always Free ARM64 Hunter
 
 on:
   schedule:
-    # Optimal for a dedicated minimal PUBLIC repo (unlimited free GitHub Actions minutes):
-    # Runs every 10 minutes; each run tries 3 polite attempts spaced 135s apart (~5 min/run, zero 429s).
-    # If you use a PRIVATE repo (2,000 free min/month), change cron to '*/20 * * * *' and --max-attempts 1.
-    - cron: "*/10 * * * *"
+    # Off-peak minutes (:07, :37) avoid GitHub's :00/:10/:30 cron drop window.
+    # Each run performs 10 polite attempts spaced 135s apart (~23 min/run, zero 429s, ~480 checks/day).
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -36,7 +35,7 @@ permissions:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -64,7 +63,7 @@ jobs:
           OCPUS="${{ inputs.ocpus || '4' }}"
           MEM="${{ inputs.memory_gb || '24' }}"
           DRY_FLAG=""
-          MAX_ATTEMPTS="3"
+          MAX_ATTEMPTS="10"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             DRY_FLAG="--dry-run"
             MAX_ATTEMPTS="1"
