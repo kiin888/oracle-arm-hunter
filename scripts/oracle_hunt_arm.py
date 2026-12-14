@@ -55,6 +55,7 @@ class HuntSpec:
     display_name: str = "hindsight-vn-backend"
     ocpus: float = 2.0
     memory_in_gbs: float = 12.0
+    size_ladder: tuple[tuple[float, float], ...] = ()
     boot_volume_size_in_gbs: int = 60
     vcn_name: str = "hindsight-vcn"
     operating_system: str = "Canonical Ubuntu"
@@ -65,21 +66,42 @@ class HuntSpec:
     auto_deploy: bool = False
     exit_zero_on_capacity: bool = False
 
+    def effective_size_ladder(self) -> tuple[tuple[float, float], ...]:
+        return self.size_ladder if self.size_ladder else ((self.ocpus, self.memory_in_gbs),)
+
+
+def parse_size_ladder(raw: str | None) -> tuple[tuple[float, float], ...]:
+    """Parse '4:24,2:12' into ((4.0, 24.0), (2.0, 12.0))."""
+    text = (raw or "").strip()
+    if not text:
+        return ()
+    pairs: list[tuple[float, float]] = []
+    for item in text.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"Invalid size_ladder entry '{part}'; expected '<ocpus>:<ram_gb>'.")
+        c_str, m_str = part.split(":", 1)
+        pairs.append((float(c_str.strip()), float(m_str.strip())))
+    return tuple(pairs)
+
 
 def validate_always_free_spec(spec: HuntSpec) -> None:
     """Refuse any parameters that could exceed Oracle Always Free ARM64 limits."""
-    if spec.ocpus < 1.0 or spec.ocpus > MAX_FREE_OCPUS:
-        raise ValueError(
-            f"ocpus={spec.ocpus} exceeds Always Free range [1, {MAX_FREE_OCPUS}]."
-        )
-    if spec.memory_in_gbs < 1.0 or spec.memory_in_gbs > MAX_FREE_MEMORY_GB:
-        raise ValueError(
-            f"memory_in_gbs={spec.memory_in_gbs} exceeds Always Free range [1, {MAX_FREE_MEMORY_GB}]."
-        )
-    if spec.memory_in_gbs > spec.ocpus * 6.0:
-        raise ValueError(
-            f"memory_in_gbs={spec.memory_in_gbs} exceeds OCI A1.Flex ratio (max 6 GB per OCPU)."
-        )
+    for ocpus, memory_in_gbs in spec.effective_size_ladder():
+        if ocpus < 1.0 or ocpus > MAX_FREE_OCPUS:
+            raise ValueError(
+                f"ocpus={ocpus} exceeds Always Free range [1, {MAX_FREE_OCPUS}]."
+            )
+        if memory_in_gbs < 1.0 or memory_in_gbs > MAX_FREE_MEMORY_GB:
+            raise ValueError(
+                f"memory_in_gbs={memory_in_gbs} exceeds Always Free range [1, {MAX_FREE_MEMORY_GB}]."
+            )
+        if memory_in_gbs > ocpus * 6.0:
+            raise ValueError(
+                f"memory_in_gbs={memory_in_gbs} exceeds OCI A1.Flex ratio (max 6 GB per OCPU)."
+            )
     if (
         spec.boot_volume_size_in_gbs < MIN_FREE_BOOT_VOLUME_GB
         or spec.boot_volume_size_in_gbs > MAX_FREE_BOOT_VOLUME_GB
@@ -522,11 +544,12 @@ def run_hunt(
         subnet.display_name,
         image.display_name,
     )
+    size_ladder = spec.effective_size_ladder()
+    ladder_label = ", ".join(f"{c:g} OCPU / {m:g} GB" for c, m in size_ladder)
     logger.info(
-        "Target Always Free shape: %s (%g OCPU, %g GB RAM, %d GB boot volume)",
+        "Target Always Free shape: %s (ladder: [%s], %d GB boot volume)",
         ALWAYS_FREE_SHAPE,
-        spec.ocpus,
-        spec.memory_in_gbs,
+        ladder_label,
         spec.boot_volume_size_in_gbs,
     )
 
@@ -562,8 +585,9 @@ def run_hunt(
             "image_id": image.id,
             "image_name": image.display_name,
             "shape": ALWAYS_FREE_SHAPE,
-            "ocpus": spec.ocpus,
-            "memory_in_gbs": spec.memory_in_gbs,
+            "size_ladder": [
+                {"ocpus": c, "memory_in_gbs": m} for c, m in size_ladder
+            ],
             "boot_volume_size_in_gbs": spec.boot_volume_size_in_gbs,
             "ssh_key_path": str(priv_key_path) if priv_key_path else "(env:SSH_PUBLIC_KEY)",
         }
@@ -575,14 +599,15 @@ def run_hunt(
     while True:
         for ad_name in ad_names:
             attempt += 1
+            req_ocpus, req_mem = size_ladder[(attempt - 1) % len(size_ladder)]
             launch_details = oci.core.models.LaunchInstanceDetails(
                 availability_domain=ad_name,
                 compartment_id=compartment_id,
                 display_name=spec.display_name,
                 shape=ALWAYS_FREE_SHAPE,
                 shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=float(spec.ocpus),
-                    memory_in_gbs=float(spec.memory_in_gbs),
+                    ocpus=float(req_ocpus),
+                    memory_in_gbs=float(req_mem),
                 ),
                 create_vnic_details=oci.core.models.CreateVnicDetails(
                     subnet_id=subnet.id,
@@ -600,22 +625,39 @@ def run_hunt(
                     "[Attempt #%d] Requesting %s (%g OCPU / %g GB) in %s...",
                     attempt,
                     ALWAYS_FREE_SHAPE,
-                    spec.ocpus,
-                    spec.memory_in_gbs,
+                    req_ocpus,
+                    req_mem,
                     ad_name,
                 )
                 resp = compute_client.launch_instance(launch_details)
                 created = resp.data
                 logger.info(
-                    "SUCCESS! Instance %s accepted by Oracle (state=%s). Waiting for RUNNING + Public IP...",
+                    "SUCCESS! Instance %s (%g OCPU / %g GB) accepted by Oracle (state=%s). Waiting for RUNNING + Public IP...",
                     created.id,
+                    req_ocpus,
+                    req_mem,
                     created.lifecycle_state,
                 )
                 inst, public_ip = wait_for_running_and_public_ip(
                     compute_client, vnet_client, compartment_id, created.id
                 )
+                won_spec = HuntSpec(
+                    display_name=spec.display_name,
+                    ocpus=req_ocpus,
+                    memory_in_gbs=req_mem,
+                    size_ladder=spec.size_ladder,
+                    boot_volume_size_in_gbs=spec.boot_volume_size_in_gbs,
+                    vcn_name=spec.vcn_name,
+                    operating_system=spec.operating_system,
+                    operating_system_version=spec.operating_system_version,
+                    interval_seconds=spec.interval_seconds,
+                    max_attempts=spec.max_attempts,
+                    open_web_ports=spec.open_web_ports,
+                    auto_deploy=spec.auto_deploy,
+                    exit_zero_on_capacity=spec.exit_zero_on_capacity,
+                )
                 return _finalize_success(
-                    inst, public_ip, region, priv_key_path, output_json, spec
+                    inst, public_ip, region, priv_key_path, output_json, won_spec
                 )
             except oci.exceptions.ServiceError as exc:
                 category, rec_wait = classify_oci_error(
@@ -726,6 +768,8 @@ def _finalize_success(
             "api_https_url": f"https://{api_host}",
             "display_name": str(inst.display_name),
             "region": region,
+            "ocpus": f"{spec.ocpus:g}",
+            "memory_in_gbs": f"{spec.memory_in_gbs:g}",
         }
     )
 
@@ -808,6 +852,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Always Free RAM in GB (1-24, max 6 GB/OCPU; default: 12).",
     )
     parser.add_argument(
+        "--size-ladder",
+        default="",
+        help="Optional comma-separated '<ocpus>:<ram_gb>' ladder to alternate across attempts (e.g. '4:24,2:12').",
+    )
+    parser.add_argument(
         "--boot-volume-gb",
         type=int,
         default=60,
@@ -855,6 +904,7 @@ def main(argv: list[str] | None = None) -> int:
         display_name=args.display_name,
         ocpus=args.ocpus,
         memory_in_gbs=args.memory_gb,
+        size_ladder=parse_size_ladder(args.size_ladder),
         boot_volume_size_in_gbs=args.boot_volume_gb,
         interval_seconds=args.interval,
         max_attempts=args.max_attempts,

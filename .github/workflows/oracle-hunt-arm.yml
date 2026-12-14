@@ -12,15 +12,10 @@ on:
         required: false
         default: false
         type: boolean
-      ocpus:
-        description: "Always Free OCPUs (1-4)"
+      size_ladder:
+        description: "Comma-separated OCPU:RAM ladder (e.g. '4:24,2:12')"
         required: false
-        default: "4"
-        type: string
-      memory_gb:
-        description: "Always Free RAM GB (1-24)"
-        required: false
-        default: "24"
+        default: "4:24,2:12"
         type: string
 
 concurrency:
@@ -60,19 +55,17 @@ jobs:
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
         run: |
-          OCPUS="${{ inputs.ocpus || '4' }}"
-          MEM="${{ inputs.memory_gb || '24' }}"
+          LADDER="${{ inputs.size_ladder || '4:24,2:12' }}"
           DRY_FLAG=""
-          MAX_ATTEMPTS="10"
+          MAX_ATTEMPTS="12"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             DRY_FLAG="--dry-run"
             MAX_ATTEMPTS="1"
           fi
           python scripts/oracle_hunt_arm.py \
-            --ocpus "$OCPUS" \
-            --memory-gb "$MEM" \
+            --size-ladder "$LADDER" \
             --boot-volume-gb 60 \
-            --interval 135 \
+            --interval 115 \
             --max-attempts "$MAX_ATTEMPTS" \
             --exit-zero-on-capacity \
             --output-json /tmp/oracle_instance.json \
@@ -90,7 +83,7 @@ jobs:
             echo "## Oracle Always Free ARM64 VPS Provisioned"
             echo "- **Region:** \`${{ steps.hunt.outputs.region }}\`"
             echo "- **Instance:** \`${{ steps.hunt.outputs.display_name }}\`"
-            echo "- **Shape:** \`VM.Standard.A1.Flex\` (${{ inputs.ocpus || '4' }} OCPU / ${{ inputs.memory_gb || '24' }} GB RAM)"
+            echo "- **Shape:** \`VM.Standard.A1.Flex\` (${{ steps.hunt.outputs.ocpus }} OCPU / ${{ steps.hunt.outputs.memory_in_gbs }} GB RAM)"
             echo "- Check Oracle Cloud Console -> Compute -> Instances for Public IP (not printed in public issue for safety)."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -100,7 +93,7 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$REPO/issues" \
-            -d "{\"title\":\"Oracle ARM64 VPS da san thanh cong (${{ steps.hunt.outputs.region }})\",\"body\":\"VPS Always Free (${{ inputs.ocpus || '4' }} OCPU / ${{ inputs.memory_gb || '24' }} GB RAM) da duoc tao thanh cong!\n\nWorkflow da tu dong tat lich chay dinh ky.\nVao Oracle Cloud Console -> Compute -> Instances de lay Public IP, sau do chay lenh deploy tu may tinh cua ban.\n\nRun log: $RUN_URL\"}"
+            -d "{\"title\":\"Oracle ARM64 VPS da san thanh cong (${{ steps.hunt.outputs.ocpus }} OCPU / ${{ steps.hunt.outputs.memory_in_gbs }} GB - ${{ steps.hunt.outputs.region }})\",\"body\":\"VPS Always Free (${{ steps.hunt.outputs.ocpus }} OCPU / ${{ steps.hunt.outputs.memory_in_gbs }} GB RAM) da duoc tao thanh cong!\n\nWorkflow da tu dong tat lich chay dinh ky.\nVao Oracle Cloud Console -> Compute -> Instances de lay Public IP.\n\nRun log: $RUN_URL\"}"
 
       - name: Auto-disable scheduled workflow after provisioning
         if: steps.hunt.outputs.provisioned == 'true'
