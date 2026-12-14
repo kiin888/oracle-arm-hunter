@@ -1,0 +1,116 @@
+name: Oracle Always Free ARM64 Hunter
+
+on:
+  schedule:
+    # Optimal for a dedicated minimal PUBLIC repo (unlimited free GitHub Actions minutes):
+    # Runs every 10 minutes; each run tries 3 polite attempts spaced 135s apart (~5 min/run, zero 429s).
+    # If you use a PRIVATE repo (2,000 free min/month), change cron to '*/20 * * * *' and --max-attempts 1.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate OCI credentials & VCN without launching"
+        required: false
+        default: false
+        type: boolean
+      ocpus:
+        description: "Always Free OCPUs (1-4)"
+        required: false
+        default: "4"
+        type: string
+      memory_gb:
+        description: "Always Free RAM GB (1-24)"
+        required: false
+        default: "24"
+        type: string
+
+concurrency:
+  group: oracle-always-free-arm64-hunter
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements-hunter.txt"
+
+      - name: Install OCI SDK
+        run: pip install --no-cache-dir -r requirements-hunter.txt
+
+      - name: Attempt Oracle Always Free ARM64 provisioning
+        id: hunt
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          OCPUS="${{ inputs.ocpus || '4' }}"
+          MEM="${{ inputs.memory_gb || '24' }}"
+          DRY_FLAG=""
+          MAX_ATTEMPTS="3"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            DRY_FLAG="--dry-run"
+            MAX_ATTEMPTS="1"
+          fi
+          python scripts/oracle_hunt_arm.py \
+            --ocpus "$OCPUS" \
+            --memory-gb "$MEM" \
+            --boot-volume-gb 60 \
+            --interval 135 \
+            --max-attempts "$MAX_ATTEMPTS" \
+            --exit-zero-on-capacity \
+            --output-json /tmp/oracle_instance.json \
+            --log-file /tmp/oracle_hunt.log \
+            $DRY_FLAG
+
+      - name: Record summary & notify via GitHub Issue (Email alert)
+        if: steps.hunt.outputs.provisioned == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "## Oracle Always Free ARM64 VPS Provisioned"
+            echo "- **Region:** \`${{ steps.hunt.outputs.region }}\`"
+            echo "- **Instance:** \`${{ steps.hunt.outputs.display_name }}\`"
+            echo "- **Shape:** \`VM.Standard.A1.Flex\` (${{ inputs.ocpus || '4' }} OCPU / ${{ inputs.memory_gb || '24' }} GB RAM)"
+            echo "- Check Oracle Cloud Console -> Compute -> Instances for Public IP (not printed in public issue for safety)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Opening an Issue triggers GitHub's native email & mobile push notification automatically.
+          # Intentionally omits Public IP & OCIDs so it is safe even on a Public repo.
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/issues" \
+            -d "{\"title\":\"Oracle ARM64 VPS da san thanh cong (${{ steps.hunt.outputs.region }})\",\"body\":\"VPS Always Free (${{ inputs.ocpus || '4' }} OCPU / ${{ inputs.memory_gb || '24' }} GB RAM) da duoc tao thanh cong!\n\nWorkflow da tu dong tat lich chay dinh ky.\nVao Oracle Cloud Console -> Compute -> Instances de lay Public IP, sau do chay lenh deploy tu may tinh cua ban.\n\nRun log: $RUN_URL\"}"
+
+      - name: Auto-disable scheduled workflow after provisioning
+        if: steps.hunt.outputs.provisioned == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          curl -fsSL -X PUT \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/workflows/oracle-hunt-arm.yml/disable"
+          echo "Disabled workflow oracle-hunt-arm.yml cleanly."
