@@ -30,7 +30,7 @@ permissions:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 65
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,7 +57,7 @@ jobs:
         run: |
           LADDER="${{ inputs.size_ladder || '4:24,2:12' }}"
           DRY_FLAG=""
-          MAX_ATTEMPTS="12"
+          MAX_ATTEMPTS="25"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             DRY_FLAG="--dry-run"
             MAX_ATTEMPTS="1"
@@ -71,6 +71,34 @@ jobs:
             --output-json /tmp/oracle_instance.json \
             --log-file /tmp/oracle_hunt.log \
             $DRY_FLAG
+
+      - name: Relay next 50-min hunt leg (bypasses flaky GitHub cron)
+        if: steps.hunt.outcome == 'success' && steps.hunt.outputs.provisioned != 'true' && inputs.dry_run != true
+        env:
+          RELAY_TOKEN: ${{ secrets.GH_DISPATCH_TOKEN }}
+          REPO: ${{ github.repository }}
+          LADDER: ${{ inputs.size_ladder || '4:24,2:12' }}
+        run: |
+          if [ -z "$RELAY_TOKEN" ]; then
+            echo "GH_DISPATCH_TOKEN not configured; relying on schedule cron."
+            exit 0
+          fi
+          # Only chain if workflow is still active
+          STATE=$(curl -fsSL \
+            -H "Authorization: Bearer $RELAY_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/workflows/oracle-hunt-arm.yml" \
+            | python -c "import json,sys; print(json.load(sys.stdin).get('state',''))")
+          if [ "$STATE" != "active" ]; then
+            echo "Workflow state is '$STATE'; stopping relay."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $RELAY_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/workflows/oracle-hunt-arm.yml/dispatches" \
+            -d "{\"ref\":\"main\",\"inputs\":{\"dry_run\":\"false\",\"size_ladder\":\"$LADDER\"}}"
+          echo "Relayed next 50-min hunt leg cleanly (ladder=$LADDER)."
 
       - name: Record summary & notify via GitHub Issue (Email alert)
         if: steps.hunt.outputs.provisioned == 'true'
